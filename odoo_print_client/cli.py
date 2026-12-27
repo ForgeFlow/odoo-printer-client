@@ -27,6 +27,12 @@ def main():
         help="Seconds of inactivity before sending a WebSocket keepalive ping",
     )
 
+    parser.add_argument(
+        "--state-file",
+        default=os.getenv("ODOO_STATE_FILE"),
+        help="Override the persistent bus cursor file (one file per channel)",
+    )
+
     args = parser.parse_args()
 
     # Safety check: Ensure all variables are present
@@ -40,6 +46,7 @@ def main():
         args.url, args.db, args.user, args.password, args.channel,
         ssl_verify=ssl_verify,
         ping_interval=args.ping_interval,
+        state_file=args.state_file,
     )
 
 if __name__ == "__main__":

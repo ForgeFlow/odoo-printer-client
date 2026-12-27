@@ -11,7 +11,7 @@ A secure, zero-footprint local printing client for Odoo. This client connects to
   * Uses strict Base64 decoding.
   * Prevents OS Command Injection by executing subprocesses safely without `shell=True`.
 * **Configurable Channel:** Subscribe to any Odoo Bus channel via environment variable or CLI argument, allowing multiple clients to listen on different channels simultaneously.
-* **Resilient Connection:** Sends WebSocket keepalive pings during idle periods (so proxies and NAT devices do not drop the connection) and reconnects automatically. The reconnection backoff resets after every successful connection, so a server-side disconnect is recovered within seconds, and every reconnection resumes from the last bus notification received, so the print jobs sent while the client was disconnected are delivered instead of lost.
+* **Resilient Connection:** Sends WebSocket keepalive pings during idle periods (so proxies and NAT devices do not drop the connection) and reconnects automatically. The reconnection backoff resets after every successful connection, so a server-side disconnect is recovered within seconds, and every reconnection (including a process restart) resumes from the last saved bus notification. Jobs are recoverable while they remain within the server's bus retention window.
 * **Firewall Friendly:** Uses WebSockets to initiate an outbound connection to Odoo. No inbound ports need to be opened on the client's local network.
 * **Environment Variables (.env):** Securely manage Odoo credentials without hardcoding them.
 
@@ -58,6 +58,8 @@ ODOO_PASSWORD=your_super_secure_password
 ODOO_CHANNEL=your_odoo_channel
 # Optional: seconds of inactivity before sending a keepalive ping (default 30)
 ODOO_PING_INTERVAL=30
+# Optional: explicit cursor file; normally an endpoint/database/channel-specific file is selected
+# ODOO_STATE_FILE=/var/lib/odoo-printer/office.json
 ```
 
 Secure the file so only the owner can read it:
@@ -100,6 +102,7 @@ odoo-printer \
 | `--password` | `ODOO_PASSWORD` | Odoo password |
 | `--channel` | `ODOO_CHANNEL` | Odoo Bus channel to subscribe to |
 | `--ping-interval` | `ODOO_PING_INTERVAL` | (OPTIONAL) Seconds of inactivity before sending a WebSocket keepalive ping (default: 30) |
+| `--state-file` | `ODOO_STATE_FILE` | (OPTIONAL) Path to the persistent notification cursor file |
 
 (*) Only available at command-line, it's intented to be used for testing purposes
 
@@ -111,6 +114,28 @@ To serve multiple printers or locations, run one instance per channel with diffe
 odoo-printer --channel "printer_warehouse" &
 odoo-printer --channel "printer_office" &
 ```
+
+### Restart and delivery behavior
+
+The client stores its last bus notification ID and recent handled print IDs in
+`$XDG_STATE_HOME/odoo-printer/` (default `~/.local/state/odoo-printer/`). The
+filename is derived from the Odoo endpoint, database and channel; it contains
+no credentials or documents. Keep this directory on persistent writable local
+storage, and let only one client instance consume a given channel. Each
+instance needs its own cursor file.
+
+On first startup with no saved cursor, Odoo 20's authentication response
+supplies the current bus ID, so retained historical jobs are not replayed.
+On older Odoo versions, which do not expose this ID, the first subscription
+starts at zero and may replay recent jobs. Subsequent process restarts
+resume from the saved cursor. Removing the state file intentionally starts
+a fresh subscription.
+
+The saved cursor prevents ordinary restart replay, but is not a transactional
+print acknowledgement. An abrupt crash between handing a job to CUPS and
+saving the cursor can still repeat a job. Jobs older than the server's bus
+retention cannot be recovered, and jobs rejected by local validation/CUPS
+are not automatically retried.
 
 ## How it works (Odoo side)
 
