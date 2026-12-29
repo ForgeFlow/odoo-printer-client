@@ -103,6 +103,25 @@ odoo-printer \
 
 (*) Only available at command-line, it's intented to be used for testing purposes
 
+### WebSocket API key authentication
+
+Requires [auth_websocket_api_key](https://github.com/OCA/server-auth/pull/1132)
+on Odoo 20. Create a WebSocket-scoped API key on the printer service user.
+
+```dotenv
+ODOO_URL=https://odoo.example.com
+ODOO_DB=your_database_name
+ODOO_WEBSOCKET_API_KEY=your_websocket_only_key
+ODOO_CHANNEL=printer_office_1
+```
+
+Remove `ODOO_USER` and `ODOO_PASSWORD` from the environment and .env file.
+Protect the file with `chmod 600 .env`. Verified HTTPS is required.
+
+The client establishes an anonymous database session and sends the key
+as an Authorization bearer header to the WebSocket notification route and
+the WebSocket itself. It does not log in using an ordinary user session.
+
 ### Running multiple instances
 
 To serve multiple printers or locations, run one instance per channel with different `.env` files or by passing `--channel` directly:

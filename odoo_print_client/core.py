@@ -6,6 +6,7 @@ import time
 import requests
 import websocket
 import ssl
+from urllib.parse import urlsplit
 
 _logger = logging.getLogger(__name__)
 
@@ -89,7 +90,50 @@ _RETRY_DELAYS = [5, 10, 30, 60, 120]
 DEFAULT_PING_INTERVAL = 30
 
 
-def run_client(url, db, user, password, channel, ssl_verify=True, ping_interval=DEFAULT_PING_INTERVAL):
+def _validate_key_auth(url, user, password, websocket_api_key, ssl_verify):
+    if not websocket_api_key:
+        return
+    if user or password:
+        raise ValueError("Use either username/password or a WebSocket API key, not both.")
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https" or not parsed.hostname or parsed.username
+        or parsed.password or parsed.query or parsed.fragment or not ssl_verify
+    ):
+        raise ValueError("WebSocket API key authentication requires verified HTTPS.")
+
+
+def _authenticate_websocket_key(session, url, db, key):
+    # Select the database using an anonymous session. No key is sent here.
+    selection = session.get(
+        f"{url}/web/login", params={"db": db}, allow_redirects=False, timeout=30,
+    )
+    selection.raise_for_status()
+    # Use the existing notification route to verify the header and establish
+    # the initial cursor. No user session or custom authentication route.
+    response = session.post(
+        f"{url}/websocket/peek_notifications",
+        headers={"Authorization": f"Bearer {key}"},
+        json={"jsonrpc": "2.0", "method": "call",
+              "params": {"channels": [], "last": None, "is_first_poll": True}},
+        allow_redirects=False,
+        timeout=30,
+    )
+    if response.is_redirect:
+        raise RuntimeError("WebSocket API key authentication must not redirect.")
+    response.raise_for_status()
+    data = response.json()
+    result = data.get("result") if isinstance(data, dict) else None
+    if not isinstance(result, dict) or "error" in data:
+        raise RuntimeError("WebSocket API key authentication failed.")
+    last_id = result.get("last_id")
+    if type(last_id) is not int or last_id < 0:
+        raise RuntimeError("WebSocket API key authentication returned no valid bus cursor.")
+    return last_id
+
+
+def run_client(url, db, user, password, channel, ssl_verify=True,
+               ping_interval=DEFAULT_PING_INTERVAL, websocket_api_key=None):
     """
     Authenticates with Odoo and starts the WebSocket listening loop.
     Reconnects automatically on failure with exponential backoff. The backoff
@@ -100,8 +144,9 @@ def run_client(url, db, user, password, channel, ssl_verify=True, ping_interval=
     delivered on reconnection instead of being lost (a subscription from 0 only
     replays the last 50 seconds of the bus).
     """
+    _validate_key_auth(url, user, password, websocket_api_key, ssl_verify)
     attempt = 0
-    state = {"last": 0}
+    state = {"last": None if websocket_api_key else 0}
     while True:
         connected = False
 
@@ -116,13 +161,17 @@ def run_client(url, db, user, password, channel, ssl_verify=True, ping_interval=
                 ping_interval=ping_interval,
                 on_connected=_on_connected,
                 state=state,
+                websocket_api_key=websocket_api_key,
             )
             _logger.info("Connection closed by server.")
         except KeyboardInterrupt:
             _logger.info("Shutting down.")
             break
         except Exception as e:
-            _logger.error("Unexpected error: %s", e)
+            if websocket_api_key:
+                _logger.error("WebSocket connection failed: %s", type(e).__name__)
+            else:
+                _logger.error("Unexpected error: %s", e)
 
         if connected:
             attempt = 0
@@ -134,15 +183,17 @@ def run_client(url, db, user, password, channel, ssl_verify=True, ping_interval=
 
 def _connect_and_listen(url, db, user, password, channel, ssl_verify=True,
                         ping_interval=DEFAULT_PING_INTERVAL, on_connected=None,
-                        state=None):
+                        state=None, websocket_api_key=None):
     """
     One connection: authenticate, subscribe to the channel from the last
     notification id in `state` and dispatch print jobs until the socket
     closes. `state["last"]` is updated with every notification id received, so
     the caller can resume from it on the next connection.
     """
+    _validate_key_auth(url, user, password, websocket_api_key, ssl_verify)
+    url = url.rstrip("/")
     if state is None:
-        state = {"last": 0}
+        state = {"last": None if websocket_api_key else 0}
     auth_payload = {
         "jsonrpc": "2.0",
         "method": "call",
@@ -152,27 +203,45 @@ def _connect_and_listen(url, db, user, password, channel, ssl_verify=True,
     _logger.info("Authenticating with Odoo at %s (DB: %s)...", url, db)
     with requests.Session() as session:
         session.verify = ssl_verify
-        resp = session.post(f"{url}/web/session/authenticate", json=auth_payload)
-        resp.raise_for_status()
+        if websocket_api_key:
+            bus_last = _authenticate_websocket_key(session, url, db, websocket_api_key)
+        else:
+            resp = session.post(f"{url}/web/session/authenticate", json=auth_payload)
+            resp.raise_for_status()
         session_id = session.cookies.get("session_id")
 
     if not session_id:
         raise RuntimeError("Could not obtain session_id. Check credentials.")
 
-    ws_url = url.replace("http", "ws").replace("https", "wss") + "/websocket"
+    if websocket_api_key and (state["last"] is None or state["last"] > bus_last):
+        state["last"] = bus_last
+
+    parsed_url = urlsplit(url)
+    ws_url = parsed_url._replace(
+        scheme="wss" if parsed_url.scheme == "https" else "ws",
+        path=parsed_url.path + "/websocket",
+    ).geturl()
     _logger.info("Connecting to WebSocket at %s...", ws_url)
 
     socket_sslopt = {"cert_reqs": ssl.CERT_NONE} if not ssl_verify else {}
-    socket = websocket.create_connection(
-        ws_url,
-        cookie=f"session_id={session_id}",
-        sslopt=socket_sslopt,
-        timeout=ping_interval,
-    )
+    socket_options = {
+        "cookie": f"session_id={session_id}",
+        "sslopt": socket_sslopt,
+        "timeout": ping_interval,
+    }
+    if websocket_api_key:
+        socket_options.update(
+            header=[f"Authorization: Bearer {websocket_api_key}"],
+            redirect_limit=0,
+        )
+    socket = websocket.create_connection(ws_url, **socket_options)
     try:
         socket.send(json.dumps({
             'event_name': 'subscribe',
-            'data': {'channels': [channel], 'last': state["last"]}
+            'data': {
+                'channels': [channel], 'last': state["last"],
+                **({'check_outdated': False} if websocket_api_key else {}),
+            }
         }))
 
         if state["last"]:
