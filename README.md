@@ -121,15 +121,23 @@ The client stores its last bus notification ID and recent handled print IDs in
 `$XDG_STATE_HOME/odoo-printer/` (default `~/.local/state/odoo-printer/`). The
 filename is derived from the Odoo endpoint, database and channel; it contains
 no credentials or documents. Keep this directory on persistent writable local
-storage, and let only one client instance consume a given channel. Each
-instance needs its own cursor file.
+storage. Only one client can open a given state file at a time (a separate
+lock file is used on POSIX systems). Run only one client per channel; using
+different state files or different computers does not coordinate clients.
 
 On first startup with no saved cursor, Odoo 20's authentication response
 supplies the current bus ID, so retained historical jobs are not replayed.
-On older Odoo versions, which do not expose this ID, the first subscription
+On Odoo 17.0–19.0, which do not expose this ID, the first subscription
 starts at zero and may replay recent jobs. Subsequent process restarts
 resume from the saved cursor. Removing the state file intentionally starts
-a fresh subscription.
+a fresh subscription. Stop the client before removing its state file; do
+not remove its lock file while a client is running.
+
+State updates use atomic replacement to avoid partially written JSON files.
+If the state cannot be opened or written at startup, printing does not start.
+If saving fails while running, the client retains the new state in memory,
+logs the error and retries saving while running, on reconnect and on shutdown.
+If it terminates before saving succeeds, jobs may replay on restart.
 
 The saved cursor prevents ordinary restart replay, but is not a transactional
 print acknowledgement. An abrupt crash between handing a job to CUPS and

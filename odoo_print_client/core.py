@@ -6,11 +6,8 @@ import time
 import requests
 import websocket
 import ssl
-from pathlib import Path
 
-from .state import (
-    StatePersistenceError, default_state_file, is_notification_id, load_state, save_state,
-)
+from .state import StateFile, StatePersistenceError, is_notification_id
 
 _logger = logging.getLogger(__name__)
 
@@ -106,52 +103,74 @@ def run_client(url, db, user, password, channel, ssl_verify=True,
     id received, including after a process restart. The cursor is stored
     locally; the server's bus retention bounds how long offline jobs survive.
     """
-    attempt = 0
-    filename = Path(state_file).expanduser() if state_file else default_state_file(url, db, channel)
-    state = load_state(filename)
-    # Fail immediately if persistent state cannot be written. Otherwise a
-    # restart could re-queue documents after losing the in-memory cursor.
-    save_state(filename, state)
+    with StateFile(state_file or None, url=url, db=db, channel=channel) as storage:
+        state = storage.load()
+        # Fail before printing if state cannot be read or written at startup.
+        storage.save(state)
+        dirty = False
+        save_failed = False
 
-    def persist():
-        save_state(filename, state)
+        def retry_persist():
+            nonlocal dirty, save_failed
+            if not dirty:
+                return
+            try:
+                storage.save(state)
+            except StatePersistenceError as exc:
+                if not save_failed:
+                    _logger.error("%s; keeping state in memory and retrying", exc)
+                save_failed = True
+            else:
+                if save_failed:
+                    _logger.info("Persistent print state recovered.")
+                dirty = save_failed = False
 
-    while True:
-        connected = False
+        def persist():
+            nonlocal dirty
+            dirty = True
+            retry_persist()
 
-        def _on_connected():
-            nonlocal connected
-            connected = True
-
+        attempt = 0
         try:
-            _connect_and_listen(
-                url, db, user, password, channel,
-                ssl_verify=ssl_verify,
-                ping_interval=ping_interval,
-                on_connected=_on_connected,
-                state=state,
-                persist=persist,
-            )
-            _logger.info("Connection closed by server.")
+            while True:
+                connected = False
+
+                def _on_connected():
+                    nonlocal connected
+                    connected = True
+
+                try:
+                    _connect_and_listen(
+                        url, db, user, password, channel,
+                        ssl_verify=ssl_verify,
+                        ping_interval=ping_interval,
+                        on_connected=_on_connected,
+                        state=state,
+                        persist=persist,
+                        retry_persist=retry_persist,
+                    )
+                    _logger.info("Connection closed by server.")
+                except Exception as e:
+                    _logger.error("Unexpected error: %s", e)
+
+                retry_persist()
+                if connected:
+                    attempt = 0
+                delay = _RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)]
+                _logger.info("Reconnecting in %d seconds... (attempt %d)", delay, attempt + 1)
+                time.sleep(delay)
+                attempt += 1
         except KeyboardInterrupt:
             _logger.info("Shutting down.")
-            break
-        except StatePersistenceError:
-            raise
-        except Exception as e:
-            _logger.error("Unexpected error: %s", e)
-
-        if connected:
-            attempt = 0
-        delay = _RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)]
-        _logger.info("Reconnecting in %d seconds... (attempt %d)", delay, attempt + 1)
-        time.sleep(delay)
-        attempt += 1
+        finally:
+            retry_persist()
+            if dirty:
+                _logger.error("Print state is still unsaved; restarting may replay jobs.")
 
 
 def _connect_and_listen(url, db, user, password, channel, ssl_verify=True,
                         ping_interval=DEFAULT_PING_INTERVAL, on_connected=None,
-                        state=None, persist=None):
+                        state=None, persist=None, retry_persist=None):
     """
     One connection: authenticate, subscribe to the channel from the last
     notification id in `state` and dispatch print jobs until the socket
@@ -160,8 +179,10 @@ def _connect_and_listen(url, db, user, password, channel, ssl_verify=True,
     """
     if state is None:
         state = {"last": None, "seen": []}
+    state.setdefault("last", None)
     state.setdefault("seen", [])
     persist = persist or (lambda: None)
+    retry_persist = retry_persist or (lambda: None)
     auth_payload = {
         "jsonrpc": "2.0",
         "method": "call",
@@ -220,6 +241,8 @@ def _connect_and_listen(url, db, user, password, channel, ssl_verify=True,
             on_connected()
 
         while True:
+            # Also retry dirty state while idle, without rewriting clean state.
+            retry_persist()
             try:
                 raw_message = socket.recv()
             except websocket.WebSocketTimeoutException:
