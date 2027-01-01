@@ -11,7 +11,7 @@ A secure, zero-footprint local printing client for Odoo. This client connects to
   * Uses strict Base64 decoding.
   * Prevents OS Command Injection by executing subprocesses safely without `shell=True`.
 * **Configurable Channel:** Subscribe to any Odoo Bus channel via environment variable or CLI argument, allowing multiple clients to listen on different channels simultaneously.
-* **Resilient Connection:** Sends WebSocket keepalive pings during idle periods (so proxies and NAT devices do not drop the connection) and reconnects automatically. The reconnection backoff resets after every successful connection, so a server-side disconnect is recovered within seconds, and every reconnection resumes from the last bus notification received, so the print jobs sent while the client was disconnected are delivered instead of lost.
+* **Resilient Connection:** Sends WebSocket keepalive pings during idle periods (so proxies and NAT devices do not drop the connection) and reconnects automatically. The reconnection backoff resets after every successful connection, so a server-side disconnect is recovered within seconds, and every reconnection (including a process restart) resumes from the last saved bus notification. Jobs are recoverable while they remain within the server's bus retention window.
 * **Firewall Friendly:** Uses WebSockets to initiate an outbound connection to Odoo. No inbound ports need to be opened on the client's local network.
 * **Environment Variables (.env):** Securely manage Odoo credentials without hardcoding them.
 
@@ -58,6 +58,8 @@ ODOO_PASSWORD=your_super_secure_password
 ODOO_CHANNEL=your_odoo_channel
 # Optional: seconds of inactivity before sending a keepalive ping (default 30)
 ODOO_PING_INTERVAL=30
+# Optional: explicit cursor file; normally an endpoint/database/channel-specific file is selected
+# ODOO_STATE_FILE=/var/lib/odoo-printer/office.json
 ```
 
 Secure the file so only the owner can read it:
@@ -100,6 +102,7 @@ odoo-printer \
 | `--password` | `ODOO_PASSWORD` | Odoo password |
 | `--channel` | `ODOO_CHANNEL` | Odoo Bus channel to subscribe to |
 | `--ping-interval` | `ODOO_PING_INTERVAL` | (OPTIONAL) Seconds of inactivity before sending a WebSocket keepalive ping (default: 30) |
+| `--state-file` | `ODOO_STATE_FILE` | (OPTIONAL) Path to the persistent notification cursor file |
 
 (*) Only available at command-line, it's intented to be used for testing purposes
 
@@ -111,6 +114,36 @@ To serve multiple printers or locations, run one instance per channel with diffe
 odoo-printer --channel "printer_warehouse" &
 odoo-printer --channel "printer_office" &
 ```
+
+### Restart and delivery behavior
+
+The client stores its last bus notification ID and recent handled print IDs in
+`$XDG_STATE_HOME/odoo-printer/` (default `~/.local/state/odoo-printer/`). The
+filename is derived from the Odoo endpoint, database and channel; it contains
+no credentials or documents. Keep this directory on persistent writable local
+storage. Only one client can open a given state file at a time (a separate
+lock file is used on POSIX systems). Run only one client per channel; using
+different state files or different computers does not coordinate clients.
+
+On first startup with no saved cursor, Odoo 20's authentication response
+supplies the current bus ID, so retained historical jobs are not replayed.
+On Odoo 17.0–19.0, which do not expose this ID, the first subscription
+starts at zero and may replay recent jobs. Subsequent process restarts
+resume from the saved cursor. Removing the state file intentionally starts
+a fresh subscription. Stop the client before removing its state file; do
+not remove its lock file while a client is running.
+
+State updates use atomic replacement to avoid partially written JSON files.
+If the state cannot be opened or written at startup, printing does not start.
+If saving fails while running, the client retains the new state in memory,
+logs the error and retries saving while running, on reconnect and on shutdown.
+If it terminates before saving succeeds, jobs may replay on restart.
+
+The saved cursor prevents ordinary restart replay, but is not a transactional
+print acknowledgement. An abrupt crash between handing a job to CUPS and
+saving the cursor can still repeat a job. Jobs older than the server's bus
+retention cannot be recovered, and jobs rejected by local validation/CUPS
+are not automatically retried.
 
 ## How it works (Odoo side)
 
@@ -146,3 +179,42 @@ Validated against the `^XA` ZPL start-of-label marker and sent to CUPS via `lp -
 ## License
 
 [LGPL-3.0](LICENSE)
+
+## Remote job tracking (Odoo 20)
+
+Requires the remote-job extension of `base_report_to_printer_websocket`.
+Install the optional CUPS Python bindings (on Debian/Ubuntu, install
+`libcups2-dev`, `python3-dev` and a compiler before installing the extra):
+
+```bash
+pip install '.[remote]'
+odoo-printer --remote-jobs
+```
+
+Use the normal username/password configuration and enable **Remote Job
+Tracking** on the corresponding Odoo printers. Remove `ODOO_STATE_FILE`
+from the environment and `.env`; remote mode does not create a cursor file.
+The WebSocket only wakes the reconciler. Pending jobs are also polled at
+startup and every five seconds (`--poll-interval` / `ODOO_POLL_INTERVAL`),
+even without a WebSocket connection. Set `ODOO_REMOTE_JOBS=1` to enable
+remote mode through the environment.
+
+Use a dedicated internal Odoo user per CUPS host. Remote mode reconciles
+all tracked printers assigned to that user, not just the subscribed channel.
+Run the client and `lp` under the same OS account and with the same CUPS
+server as the CUPS Python bindings. Keep sufficient CUPS job history
+(`PreserveJobHistory`, `MaxJobs`) to cover expected offline periods.
+
+Before printing, the client atomically claims the Odoo record. The UUID
+is used as the CUPS job title. The client reports explicit CUPS states,
+including cancellation and abortion. Restarting the client reconciles
+claimed jobs but does not submit them again. Missing CUPS history or a
+crash before/while submitting requires manual inspection of the Odoo job
+and the CUPS history. This intentionally favors avoiding duplicate
+submission over automatically retrying an uncertain job. Completion
+means CUPS reported completion, not confirmation of physical output.
+
+Legacy and tracked jobs are mutually exclusive for a client in remote
+mode. Leave legacy printers and clients on their current configuration
+until ready to switch. Do not enable tracking for real printers until
+the end-to-end tests have passed on a dedicated test printer.

@@ -18,6 +18,7 @@ setup(
         "websocket-client",
         "python-dotenv",
     ],
+    extras_require={"remote": ["pycups"]},
     entry_points={
         "console_scripts": [
             "odoo-printer=odoo_print_client.cli:main",
