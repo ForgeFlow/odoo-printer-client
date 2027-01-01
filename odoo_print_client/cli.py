@@ -33,7 +33,24 @@ def main():
         help="Override the persistent bus cursor file (one file per channel)",
     )
 
+    parser.add_argument(
+        "--remote-jobs",
+        action="store_true",
+        default=os.getenv("ODOO_REMOTE_JOBS", "").lower() in ("1", "true", "yes"),
+        help="Use Odoo printing.job records instead of a local state file",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=int,
+        default=int(os.getenv("ODOO_POLL_INTERVAL", "5")),
+        help="Remote job reconciliation interval in seconds (default: 5)",
+    )
+
     args = parser.parse_args()
+    if args.remote_jobs and args.state_file:
+        parser.error("--remote-jobs cannot be combined with --state-file")
+    if args.remote_jobs and args.poll_interval < 1:
+        parser.error("--poll-interval must be at least 1")
 
     # Safety check: Ensure all variables are present
     if not all([args.url, args.db, args.user, args.password, args.channel]):
@@ -47,6 +64,8 @@ def main():
         ssl_verify=ssl_verify,
         ping_interval=args.ping_interval,
         state_file=args.state_file,
+        remote_jobs=args.remote_jobs,
+        poll_interval=args.poll_interval,
     )
 
 if __name__ == "__main__":

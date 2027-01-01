@@ -93,7 +93,8 @@ _RECENT_PRINT_IDS = 4096
 
 
 def run_client(url, db, user, password, channel, ssl_verify=True,
-               ping_interval=DEFAULT_PING_INTERVAL, state_file=None):
+               ping_interval=DEFAULT_PING_INTERVAL, state_file=None,
+               remote_jobs=False, poll_interval=5):
     """
     Authenticates with Odoo and starts the WebSocket listening loop.
     Reconnects automatically on failure with exponential backoff. The backoff
@@ -103,6 +104,11 @@ def run_client(url, db, user, password, channel, ssl_verify=True,
     id received, including after a process restart. The cursor is stored
     locally; the server's bus retention bounds how long offline jobs survive.
     """
+    if remote_jobs:
+        if state_file:
+            raise ValueError("Remote jobs do not use a state file.")
+        return _run_remote_client(url, db, user, password, channel, ssl_verify,
+                                  ping_interval, poll_interval)
     with StateFile(state_file or None, url=url, db=db, channel=channel) as storage:
         state = storage.load()
         # Fail before printing if state cannot be read or written at startup.
@@ -168,9 +174,45 @@ def run_client(url, db, user, password, channel, ssl_verify=True,
                 _logger.error("Print state is still unsaved; restarting may replay jobs.")
 
 
+def _run_remote_client(url, db, user, password, channel, ssl_verify,
+                       ping_interval, poll_interval):
+    from .remote import RemoteJobs
+
+    url = url.rstrip("/")
+    # This cursor is only for WebSocket wake-ups, not print delivery.
+    state = {"last": None, "seen": []}
+    attempt = 0
+    with RemoteJobs(url, db, user, password, ssl_verify, poll_interval) as worker:
+        try:
+            while True:
+                connected = False
+
+                def on_connected():
+                    nonlocal connected
+                    connected = True
+                    worker.wake()
+
+                try:
+                    _connect_and_listen(
+                        url, db, user, password, channel,
+                        ssl_verify=ssl_verify, ping_interval=ping_interval,
+                        on_connected=on_connected, state=state,
+                        remote_wake=worker.wake,
+                    )
+                except Exception as exc:
+                    _logger.error("WebSocket wake-up connection failed: %s", exc)
+                if connected:
+                    attempt = 0
+                delay = _RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)]
+                time.sleep(delay)
+                attempt += 1
+        except KeyboardInterrupt:
+            _logger.info("Shutting down remote job worker.")
+
+
 def _connect_and_listen(url, db, user, password, channel, ssl_verify=True,
                         ping_interval=DEFAULT_PING_INTERVAL, on_connected=None,
-                        state=None, persist=None, retry_persist=None):
+                        state=None, persist=None, retry_persist=None, remote_wake=None):
     """
     One connection: authenticate, subscribe to the channel from the last
     notification id in `state` and dispatch print jobs until the socket
@@ -276,6 +318,13 @@ def _connect_and_listen(url, db, user, password, channel, ssl_verify=True,
                     bus_message = event.get("message", {})
                     if isinstance(bus_message, dict) and bus_message.get("type") == "print_job":
                         real_payload = bus_message.get("payload", {})
+                        if remote_wake is not None:
+                            if isinstance(real_payload, dict) and real_payload.get("job_uuid"):
+                                remote_wake()
+                            elif isinstance(real_payload, dict) and "file_data" in real_payload:
+                                _logger.warning("Legacy print job ignored in remote job mode.")
+                            state["last"] = max(state["last"], event_id)
+                            continue
                         if (
                             isinstance(real_payload, dict)
                             and "file_data" in real_payload

@@ -179,3 +179,42 @@ Validated against the `^XA` ZPL start-of-label marker and sent to CUPS via `lp -
 ## License
 
 [LGPL-3.0](LICENSE)
+
+## Remote job tracking (Odoo 20)
+
+Requires the remote-job extension of `base_report_to_printer_websocket`.
+Install the optional CUPS Python bindings (on Debian/Ubuntu, install
+`libcups2-dev`, `python3-dev` and a compiler before installing the extra):
+
+```bash
+pip install '.[remote]'
+odoo-printer --remote-jobs
+```
+
+Use the normal username/password configuration and enable **Remote Job
+Tracking** on the corresponding Odoo printers. Remove `ODOO_STATE_FILE`
+from the environment and `.env`; remote mode does not create a cursor file.
+The WebSocket only wakes the reconciler. Pending jobs are also polled at
+startup and every five seconds (`--poll-interval` / `ODOO_POLL_INTERVAL`),
+even without a WebSocket connection. Set `ODOO_REMOTE_JOBS=1` to enable
+remote mode through the environment.
+
+Use a dedicated internal Odoo user per CUPS host. Remote mode reconciles
+all tracked printers assigned to that user, not just the subscribed channel.
+Run the client and `lp` under the same OS account and with the same CUPS
+server as the CUPS Python bindings. Keep sufficient CUPS job history
+(`PreserveJobHistory`, `MaxJobs`) to cover expected offline periods.
+
+Before printing, the client atomically claims the Odoo record. The UUID
+is used as the CUPS job title. The client reports explicit CUPS states,
+including cancellation and abortion. Restarting the client reconciles
+claimed jobs but does not submit them again. Missing CUPS history or a
+crash before/while submitting requires manual inspection of the Odoo job
+and the CUPS history. This intentionally favors avoiding duplicate
+submission over automatically retrying an uncertain job. Completion
+means CUPS reported completion, not confirmation of physical output.
+
+Legacy and tracked jobs are mutually exclusive for a client in remote
+mode. Leave legacy printers and clients on their current configuration
+until ready to switch. Do not enable tracking for real printers until
+the end-to-end tests have passed on a dedicated test printer.
